@@ -741,6 +741,168 @@ async def stats_mini(ctx):
         print(f"   ✅ stats_mini command COMPLETED")
 
 
+@bot.command(name='find_emoji')
+async def find_emoji(ctx, emoji: str, limit: int = 20):
+    """Find all messages with a specific emoji reaction (searches channel and threads)
+    
+    Args:
+        emoji: The emoji to search for (e.g., 👍, ⭐, 📌)
+        limit: Maximum number of messages to show (default: 20, max: 50)
+    """
+    # Validate limit
+    if limit < 1 or limit > 50:
+        await ctx.send("❌ Limit must be between 1 and 50!")
+        return
+    
+    status_msg = await ctx.send(f"🔍 **Searching for messages with {emoji} (including threads)...**")
+    
+    try:
+        messages_with_emoji = []
+        messages_scanned = 0
+        threads_scanned = 0
+        scan_limit = 1000  # Scan last 1000 messages per channel/thread
+        
+        # Function to search messages in a channel/thread
+        async def search_channel_messages(channel, channel_name):
+            nonlocal messages_scanned, messages_with_emoji
+            
+            async for message in channel.history(limit=scan_limit):
+                messages_scanned += 1
+                
+                # Check if message has the emoji reaction
+                for reaction in message.reactions:
+                    if str(reaction.emoji) == emoji:
+                        # Get reaction count and users who reacted
+                        users_who_reacted = []
+                        async for user in reaction.users():
+                            if not user.bot:
+                                users_who_reacted.append(user.display_name)
+                        
+                        if users_who_reacted:  # Only include if humans reacted
+                            messages_with_emoji.append({
+                                'message': message,
+                                'count': reaction.count,
+                                'users': users_who_reacted[:5],  # First 5 users
+                                'location': channel_name
+                            })
+                        break
+                
+                # Stop if we found enough
+                if len(messages_with_emoji) >= limit:
+                    return True  # Signal to stop searching
+                
+                # Update progress every 100 messages
+                if messages_scanned % 100 == 0:
+                    try:
+                        await status_msg.edit(content=f"🔍 **Searching...** {messages_scanned} msgs, {threads_scanned} threads | Found {len(messages_with_emoji)} with {emoji}")
+                    except:
+                        pass
+            
+            return False  # Continue searching
+        
+        # Search main channel
+        should_stop = await search_channel_messages(ctx.channel, f"#{ctx.channel.name}")
+        
+        # Search active threads if we haven't found enough
+        if not should_stop:
+            try:
+                # Get active threads
+                active_threads = ctx.channel.threads
+                for thread in active_threads:
+                    threads_scanned += 1
+                    await status_msg.edit(content=f"🔍 **Searching thread: {thread.name}...**")
+                    should_stop = await search_channel_messages(thread, f"🧵 {thread.name}")
+                    if should_stop:
+                        break
+                
+                # Get archived threads if still haven't found enough
+                if not should_stop:
+                    async for thread in ctx.channel.archived_threads(limit=10):
+                        threads_scanned += 1
+                        await status_msg.edit(content=f"🔍 **Searching archived thread: {thread.name}...**")
+                        should_stop = await search_channel_messages(thread, f"🧵 {thread.name} (archived)")
+                        if should_stop:
+                            break
+            except Exception as e:
+                # If thread searching fails, continue with what we found
+                if DEBUG_MODE:
+                    print(f"Thread search error: {e}")
+                pass
+        
+        # Create result embed
+        if not messages_with_emoji:
+            await status_msg.edit(content=f"❌ No messages found with {emoji} emoji in the last {messages_scanned} messages.")
+            return
+        
+        # Delete status message
+        await status_msg.delete()
+        
+        # Send results in multiple embeds (10 messages per embed due to Discord limits)
+        messages_per_embed = 10
+        total_messages = len(messages_with_emoji)
+        num_embeds = (total_messages + messages_per_embed - 1) // messages_per_embed  # Ceiling division
+        
+        for embed_num in range(num_embeds):
+            start_idx = embed_num * messages_per_embed
+            end_idx = min(start_idx + messages_per_embed, total_messages)
+            
+            # Create embed for this batch
+            if num_embeds > 1:
+                embed = discord.Embed(
+                    title=f"📌 Messages Tagged with {emoji} (Part {embed_num + 1}/{num_embeds})",
+                    description=f"Showing messages {start_idx + 1}-{end_idx} of {total_messages}",
+                    color=discord.Color.blue(),
+                    timestamp=datetime.utcnow()
+                )
+            else:
+                embed = discord.Embed(
+                    title=f"📌 Messages Tagged with {emoji}",
+                    description=f"Found {total_messages} message(s) with this emoji",
+                    color=discord.Color.blue(),
+                    timestamp=datetime.utcnow()
+                )
+            
+            # Add messages to this embed
+            for i in range(start_idx, end_idx):
+                item = messages_with_emoji[i]
+                msg = item['message']
+                count = item['count']
+                users = item['users']
+                location = item.get('location', f"#{ctx.channel.name}")
+                
+                # Get message preview
+                content_preview = msg.content[:100] if msg.content else "[No text content]"
+                if len(msg.content) > 100:
+                    content_preview += "..."
+                
+                # Format user list
+                users_text = ", ".join(users)
+                if len(item['users']) > 5:
+                    users_text += f" +{len(item['users']) - 5} more"
+                
+                # Create field
+                field_value = f"**Location:** {location}\n"
+                field_value += f"**Author:** {msg.author.display_name}\n"
+                field_value += f"**Date:** {msg.created_at.strftime('%Y-%m-%d %H:%M')}\n"
+                field_value += f"**{emoji}:** {count} reaction(s) ({users_text})\n"
+                field_value += f"**Preview:** {content_preview}\n"
+                field_value += f"**[Jump to Message]({msg.jump_url})**"
+                
+                embed.add_field(
+                    name=f"Message #{i + 1}",
+                    value=field_value,
+                    inline=False
+                )
+            
+            # Add footer to last embed
+            if embed_num == num_embeds - 1:
+                embed.set_footer(text=f"Scanned {messages_scanned} messages in #{ctx.channel.name}")
+            
+            await ctx.send(embed=embed)
+        
+    except Exception as e:
+        await status_msg.edit(content=f"❌ Error searching messages: {str(e)}")
+
 @bot.command(name='stats_help')
 async def stats_help(ctx):
     """Show help for analytics commands"""
@@ -756,6 +918,7 @@ async def stats_help(ctx):
         `!stats_user [@user]` - Show stats for yourself or mentioned user
         `!stats_mini` - Show channel statistics (all-time)
         `!stats [percentage]` - Show top users ranking (default: top 50%)
+        `!find_emoji [emoji] [limit]` - Find messages with specific emoji
         `!stats_help` - Show this help message
         """,
         inline=False
@@ -773,7 +936,7 @@ async def stats_help(ctx):
     )
     
     embed.add_field(
-        name="📅 Date Range Analytics",
+        name="� Date Range Analytics",
         value="""
         **For date-specific analytics**, use the Admin Console script:
         `01-DiscordBot-Users_Stats-RunMe-ForAdminExternalConsole.py`
