@@ -58,12 +58,20 @@ DATA_FILE = '12-DiscordBot-Users_Stats-DataReport_Output.json'
 
 def load_data():
     """Load analytics data from JSON file"""
-    if os.path.exists(DATA_FILE):
+    if os.path.exists(DATA_FILE) and os.path.getsize(DATA_FILE) > 0:
         if DEBUG_MODE:
             print(f"🔍 DEBUG: Loading existing data from {DATA_FILE}")
         
-        with open(DATA_FILE, 'r', encoding='utf-8') as f:
-            data = json.load(f)
+        try:
+            with open(DATA_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, ValueError) as e:
+            print(f"⚠️ WARNING: Data file {DATA_FILE} is corrupted ({e}). Starting with fresh data.")
+            return {
+                'messages': defaultdict(lambda: defaultdict(int)),
+                'reactions_given': defaultdict(lambda: defaultdict(lambda: defaultdict(int))),
+                'reactions_received': defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+            }
             
         if DEBUG_MODE:
             print(f"   📊 Raw data loaded:")
@@ -661,6 +669,408 @@ async def stats_leaderboard(ctx, percentage: int = 50):
     
     await ctx.send(embed=embed)
 
+@bot.command(name='stats_range')
+async def stats_range(ctx, start_date: str = None, end_date: str = None):
+    """Show leaderboard for a specific date range by scanning channel history live.
+    
+    Args:
+        start_date: Start date in YYYY-MM-DD format (optional, default: beginning of time)
+        end_date: End date in YYYY-MM-DD format (optional, default: now)
+    
+    Examples:
+        !stats_range 2025-01-01 2025-12-31   → Stats for 2025
+        !stats_range 2025-06-01               → Stats from June 1, 2025 to now
+        !stats_range                          → All-time stats (scanned live)
+    """
+    # Parse dates
+    after_date = None
+    before_date = None
+    
+    try:
+        if start_date:
+            after_date = parse_date(start_date)
+        if end_date:
+            before_date = parse_date(end_date)
+            # Set to end of day
+            before_date = before_date.replace(hour=23, minute=59, second=59)
+    except ValueError as e:
+        await ctx.send(f"❌ {str(e)}")
+        return
+    
+    # Build date range label
+    if after_date and before_date:
+        date_label = f"{start_date} to {end_date}"
+    elif after_date:
+        date_label = f"{start_date} to now"
+    elif before_date:
+        date_label = f"Beginning to {end_date}"
+    else:
+        date_label = "All Time"
+    
+    status_msg = await ctx.send(f"🔍 **Scanning channel history for {date_label}...**")
+    
+    try:
+        # Data collection
+        messages_count = defaultdict(int)      # user_id -> count
+        reactions_given = defaultdict(int)      # user_id -> count
+        reactions_received = defaultdict(int)   # user_id -> count
+        messages_scanned = 0
+        reactions_found = 0
+        scan_limit = 10000
+        
+        async for message in ctx.channel.history(limit=scan_limit, after=after_date, before=before_date, oldest_first=False):
+            messages_scanned += 1
+            
+            # Count messages (skip bots)
+            if not message.author.bot:
+                user_id = str(message.author.id)
+                messages_count[user_id] += 1
+            
+            # Count reactions
+            for reaction in message.reactions:
+                emoji = str(reaction.emoji)
+                message_author_id = str(message.author.id)
+                
+                async for user in reaction.users():
+                    if user.bot:
+                        continue
+                    reactor_id = str(user.id)
+                    reactions_found += 1
+                    reactions_given[reactor_id] += 1
+                    if reactor_id != message_author_id:
+                        reactions_received[message_author_id] += 1
+            
+            # Progress updates
+            if messages_scanned % 100 == 0:
+                try:
+                    await status_msg.edit(content=f"🔍 **Scanning {date_label}...** {messages_scanned:,} messages, {reactions_found:,} reactions")
+                except:
+                    pass
+        
+        # Check if we have data
+        if not messages_count and not reactions_given:
+            await status_msg.edit(content=f"📊 No data found for **{date_label}** in this channel.")
+            return
+        
+        # Delete status message
+        await status_msg.delete()
+        
+        # Get all unique users
+        all_users = set(messages_count.keys()) | set(reactions_given.keys()) | set(reactions_received.keys())
+        total_users = len(all_users)
+        users_to_show = max(1, min(total_users, 15))  # Show up to 15 users
+        
+        embed = discord.Embed(
+            title=f"🏆 Leaderboard — 📅 {date_label}",
+            description=f"Scanned {messages_scanned:,} messages, {reactions_found:,} reactions",
+            color=discord.Color.gold(),
+            timestamp=datetime.utcnow()
+        )
+        
+        # Helper to format leaderboard
+        async def format_leaderboard(user_scores, limit):
+            if not user_scores:
+                return "No data"
+            sorted_users = sorted(user_scores.items(), key=lambda x: x[1], reverse=True)[:limit]
+            text = ""
+            for i, (uid, score) in enumerate(sorted_users, 1):
+                try:
+                    member = ctx.guild.get_member(int(uid))
+                    name = member.display_name if member else f"User {uid}"
+                except:
+                    name = f"User {uid}"
+                medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"{i}."
+                text += f"{medal} **{name}**: {score:,}\n"
+            return text
+        
+        embed.add_field(name="💬 Messages Posted", value=await format_leaderboard(messages_count, users_to_show), inline=True)
+        embed.add_field(name="👍 Reactions Given", value=await format_leaderboard(reactions_given, users_to_show), inline=True)
+        embed.add_field(name="⭐ Reactions Received", value=await format_leaderboard(reactions_received, users_to_show), inline=True)
+        
+        embed.add_field(
+            name="💡 Usage",
+            value="`!stats_range 2025-01-01 2025-12-31`\n`!stats_range 2025-06-01`\n`!stats_user_range 2025-01-01 2025-12-31 @user`",
+            inline=False
+        )
+        
+        embed.set_footer(text=f"Channel: #{ctx.channel.name} • {total_users} users found")
+        await ctx.send(embed=embed)
+        
+    except Exception as e:
+        await status_msg.edit(content=f"❌ Error scanning: {str(e)}")
+
+
+@bot.command(name='stats_user_range')
+async def stats_user_range(ctx, start_date: str = None, end_date: str = None, member: discord.Member = None):
+    """Show stats for a specific user within a date range.
+    
+    Args:
+        start_date: Start date in YYYY-MM-DD format (optional)
+        end_date: End date in YYYY-MM-DD format (optional)
+        member: The user to check (optional, default: yourself)
+    
+    Examples:
+        !stats_user_range 2025-01-01 2025-12-31          → Your stats for 2025
+        !stats_user_range 2025-01-01 2025-12-31 @someone  → Someone's stats for 2025
+        !stats_user_range 2025-06-01                      → Your stats from June 1 to now
+    """
+    if member is None:
+        member = ctx.author
+    
+    target_user_id = str(member.id)
+    
+    # Parse dates
+    after_date = None
+    before_date = None
+    
+    try:
+        if start_date:
+            after_date = parse_date(start_date)
+        if end_date:
+            before_date = parse_date(end_date)
+            before_date = before_date.replace(hour=23, minute=59, second=59)
+    except ValueError as e:
+        await ctx.send(f"❌ {str(e)}")
+        return
+    
+    # Build date range label
+    if after_date and before_date:
+        date_label = f"{start_date} to {end_date}"
+    elif after_date:
+        date_label = f"{start_date} to now"
+    elif before_date:
+        date_label = f"Beginning to {end_date}"
+    else:
+        date_label = "All Time"
+    
+    status_msg = await ctx.send(f"🔍 **Scanning {member.display_name}'s activity for {date_label}...**")
+    
+    try:
+        message_count = 0
+        reactions_given_count = 0
+        reactions_received_count = 0
+        reactions_given_emojis = defaultdict(int)
+        reactions_received_emojis = defaultdict(int)
+        messages_scanned = 0
+        scan_limit = 10000
+        
+        async for message in ctx.channel.history(limit=scan_limit, after=after_date, before=before_date, oldest_first=False):
+            messages_scanned += 1
+            
+            # Count messages by this user
+            if not message.author.bot and str(message.author.id) == target_user_id:
+                message_count += 1
+            
+            # Count reactions
+            for reaction in message.reactions:
+                emoji = str(reaction.emoji)
+                message_author_id = str(message.author.id)
+                
+                async for user in reaction.users():
+                    if user.bot:
+                        continue
+                    reactor_id = str(user.id)
+                    
+                    # Reactions given by target user
+                    if reactor_id == target_user_id:
+                        reactions_given_count += 1
+                        reactions_given_emojis[emoji] += 1
+                    
+                    # Reactions received by target user (from others)
+                    if message_author_id == target_user_id and reactor_id != target_user_id:
+                        reactions_received_count += 1
+                        reactions_received_emojis[emoji] += 1
+            
+            # Progress updates
+            if messages_scanned % 200 == 0:
+                try:
+                    await status_msg.edit(content=f"🔍 **Scanning...** {messages_scanned:,} messages checked")
+                except:
+                    pass
+        
+        # Delete status message
+        await status_msg.delete()
+        
+        embed = discord.Embed(
+            title=f"📊 {member.display_name} — 📅 {date_label}",
+            description=f"Scanned {messages_scanned:,} messages in #{ctx.channel.name}",
+            color=discord.Color.blue(),
+            timestamp=datetime.utcnow()
+        )
+        
+        embed.add_field(name="💬 Messages Posted", value=f"{message_count:,}", inline=True)
+        embed.add_field(name="👍 Reactions Given", value=f"{reactions_given_count:,}", inline=True)
+        embed.add_field(name="⭐ Reactions Received", value=f"{reactions_received_count:,}", inline=True)
+        
+        # Top emojis given
+        if reactions_given_emojis:
+            top_given = sorted(reactions_given_emojis.items(), key=lambda x: x[1], reverse=True)[:5]
+            given_text = "\n".join([f"{e}: {c}" for e, c in top_given])
+            embed.add_field(name="🎯 Top Reactions Given", value=given_text, inline=True)
+        
+        # Top emojis received
+        if reactions_received_emojis:
+            top_received = sorted(reactions_received_emojis.items(), key=lambda x: x[1], reverse=True)[:5]
+            received_text = "\n".join([f"{e}: {c}" for e, c in top_received])
+            embed.add_field(name="🏆 Top Reactions Received", value=received_text, inline=True)
+        
+        embed.set_thumbnail(url=member.avatar.url if member.avatar else member.default_avatar.url)
+        embed.set_footer(text=f"Channel: #{ctx.channel.name}")
+        
+        await ctx.send(embed=embed)
+        
+    except Exception as e:
+        await status_msg.edit(content=f"❌ Error scanning: {str(e)}")
+
+
+@bot.command(name='stats_server')
+async def stats_server(ctx, start_date: str = None, end_date: str = None):
+    """Show server-wide leaderboard across ALL channels the bot can see, with optional date range.
+    
+    Args:
+        start_date: Start date in YYYY-MM-DD format (optional)
+        end_date: End date in YYYY-MM-DD format (optional)
+    
+    Examples:
+        !stats_server                           → All-time server-wide stats
+        !stats_server 2025-01-01 2025-12-31     → Server-wide stats for 2025
+        !stats_server 2025-06-01                → Server-wide stats from June 1 to now
+    """
+    # Parse dates
+    after_date = None
+    before_date = None
+    
+    try:
+        if start_date:
+            after_date = parse_date(start_date)
+        if end_date:
+            before_date = parse_date(end_date)
+            before_date = before_date.replace(hour=23, minute=59, second=59)
+    except ValueError as e:
+        await ctx.send(f"❌ {str(e)}")
+        return
+    
+    # Build date range label
+    if after_date and before_date:
+        date_label = f"{start_date} to {end_date}"
+    elif after_date:
+        date_label = f"{start_date} to now"
+    elif before_date:
+        date_label = f"Beginning to {end_date}"
+    else:
+        date_label = "All Time"
+    
+    status_msg = await ctx.send(f"🌐 **Scanning ALL channels server-wide for {date_label}...**\n⏳ This may take a while for large servers.")
+    
+    try:
+        # Data collection across all channels
+        messages_count = defaultdict(int)
+        reactions_given = defaultdict(int)
+        reactions_received = defaultdict(int)
+        total_messages_scanned = 0
+        total_reactions_found = 0
+        channels_scanned = 0
+        channels_skipped = 0
+        scan_limit_per_channel = 5000  # Scan up to 5000 messages per channel
+        
+        # Get all text channels the bot can see
+        text_channels = [ch for ch in ctx.guild.text_channels if ch.permissions_for(ctx.guild.me).read_message_history]
+        total_channels = len(text_channels)
+        
+        for channel in text_channels:
+            channels_scanned += 1
+            
+            try:
+                # Update progress
+                try:
+                    await status_msg.edit(content=f"🌐 **Scanning server — {date_label}**\n📝 Channel {channels_scanned}/{total_channels}: #{channel.name}\n📊 {total_messages_scanned:,} messages, {total_reactions_found:,} reactions so far")
+                except:
+                    pass
+                
+                async for message in channel.history(limit=scan_limit_per_channel, after=after_date, before=before_date, oldest_first=False):
+                    total_messages_scanned += 1
+                    
+                    # Count messages (skip bots)
+                    if not message.author.bot:
+                        user_id = str(message.author.id)
+                        messages_count[user_id] += 1
+                    
+                    # Count reactions
+                    for reaction in message.reactions:
+                        message_author_id = str(message.author.id)
+                        
+                        async for user in reaction.users():
+                            if user.bot:
+                                continue
+                            reactor_id = str(user.id)
+                            total_reactions_found += 1
+                            reactions_given[reactor_id] += 1
+                            if reactor_id != message_author_id:
+                                reactions_received[message_author_id] += 1
+                    
+            except discord.Forbidden:
+                channels_skipped += 1
+            except Exception as e:
+                channels_skipped += 1
+                if DEBUG_MODE:
+                    print(f"Error scanning #{channel.name}: {e}")
+        
+        # Check if we have data
+        if not messages_count and not reactions_given:
+            await status_msg.edit(content=f"📊 No data found server-wide for **{date_label}**.")
+            return
+        
+        # Delete status message
+        await status_msg.delete()
+        
+        # Get all unique users
+        all_users = set(messages_count.keys()) | set(reactions_given.keys()) | set(reactions_received.keys())
+        total_users = len(all_users)
+        users_to_show = max(1, min(total_users, 15))
+        
+        embed = discord.Embed(
+            title=f"🌐 Server-Wide Leaderboard — 📅 {date_label}",
+            description=f"Scanned {channels_scanned} channels | {total_messages_scanned:,} messages | {total_reactions_found:,} reactions" + (f" | {channels_skipped} skipped" if channels_skipped else ""),
+            color=discord.Color.dark_gold(),
+            timestamp=datetime.utcnow()
+        )
+        
+        # Helper to format leaderboard
+        async def format_leaderboard(user_scores, limit):
+            if not user_scores:
+                return "No data"
+            sorted_users = sorted(user_scores.items(), key=lambda x: x[1], reverse=True)[:limit]
+            text = ""
+            for i, (uid, score) in enumerate(sorted_users, 1):
+                try:
+                    member = ctx.guild.get_member(int(uid))
+                    name = member.display_name if member else f"User {uid}"
+                except:
+                    name = f"User {uid}"
+                medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"{i}."
+                text += f"{medal} **{name}**: {score:,}\n"
+            return text
+        
+        embed.add_field(name="💬 Messages Posted", value=await format_leaderboard(messages_count, users_to_show), inline=True)
+        embed.add_field(name="👍 Reactions Given", value=await format_leaderboard(reactions_given, users_to_show), inline=True)
+        embed.add_field(name="⭐ Reactions Received", value=await format_leaderboard(reactions_received, users_to_show), inline=True)
+        
+        embed.add_field(
+            name="💡 Usage",
+            value="`!stats_server` — All-time\n`!stats_server 2025-01-01 2025-12-31` — Date range\n`!stats_server 2025-06-01` — From date to now",
+            inline=False
+        )
+        
+        embed.set_footer(text=f"Server: {ctx.guild.name} • {total_users} users • {channels_scanned} channels scanned")
+        await ctx.send(embed=embed)
+        
+    except Exception as e:
+        try:
+            await status_msg.edit(content=f"❌ Error scanning server: {str(e)}")
+        except:
+            await ctx.send(f"❌ Error scanning server: {str(e)}")
+
+
 @bot.command(name='stats_mini')
 async def stats_mini(ctx):
     """Show overall statistics for the current channel"""
@@ -722,7 +1132,7 @@ async def stats_mini(ctx):
     # Add note about date range analytics
     embed.add_field(
         name="📅 Date Range Analytics",
-        value="**For date-specific analytics**, use the Admin Console script:\n`01-DiscordBot-Users_Stats-RunMe-ForAdminExternalConsole.py`",
+        value="Use `!stats_range 2025-01-01 2025-12-31` for date-filtered leaderboards\nUse `!stats_user_range 2025-01-01 2025-12-31` for your date-filtered stats",
         inline=False
     )
     
@@ -913,37 +1323,45 @@ async def stats_help(ctx):
     )
     
     embed.add_field(
-        name="📊 Discord Bot Commands",
+        name="📊 All-Time Commands",
         value="""
-        `!stats_user [@user]` - Show stats for yourself or mentioned user
-        `!stats_mini` - Show channel statistics (all-time)
-        `!stats [percentage]` - Show top users ranking (default: top 50%)
-        `!find_emoji [emoji] [limit]` - Find messages with specific emoji
+        `!stats` - Top 50% leaderboard (default)
+        `!stats 25` - Top 25% of users
+        `!stats 100` - All users
+        `!stats_mini` - Channel summary stats
+        `!stats_user` - Your own stats
+        `!stats_user @someone` - Another user's stats
+        """,
+        inline=False
+    )
+    
+    embed.add_field(
+        name="📅 Date Range Commands",
+        value="""
+        `!stats_range 2025-01-01 2025-12-31` - Leaderboard for a date range
+        `!stats_range 2025-06-01` - From a date to now
+        `!stats_user_range 2025-01-01 2025-12-31` - Your stats for a date range
+        `!stats_user_range 2025-01-01 2025-12-31 @user` - User's stats for a date range
+        """,
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🌐 Server-Wide Commands",
+        value="""
+        `!stats_server` - Server-wide leaderboard (all channels)
+        `!stats_server 2025-01-01 2025-12-31` - Server-wide for a date range
+        `!stats_server 2025-06-01` - Server-wide from a date to now
+        """,
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🔍 Search Commands",
+        value="""
+        `!find_emoji 👍` - Find messages with a specific emoji
+        `!find_emoji ⭐ 10` - Find up to 10 messages with ⭐
         `!stats_help` - Show this help message
-        """,
-        inline=False
-    )
-    
-    embed.add_field(
-        name="🏆 Leaderboard Examples",
-        value="""
-        `!stats` - Show top 50% of users (default)
-        `!stats 25` - Show top 25% of users
-        `!stats 75` - Show top 75% of users
-        `!stats 100` - Show all users
-        """,
-        inline=False
-    )
-    
-    embed.add_field(
-        name="� Date Range Analytics",
-        value="""
-        **For date-specific analytics**, use the Admin Console script:
-        `01-DiscordBot-Users_Stats-RunMe-ForAdminExternalConsole.py`
-        
-        Examples:
-        `python script.py --start=2024-01-01`
-        `python script.py --start=2024-01-01 --end=2024-12-31`
         """,
         inline=False
     )
