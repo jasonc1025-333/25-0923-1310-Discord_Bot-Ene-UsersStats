@@ -248,6 +248,46 @@ async def ensure_reaction_data(ctx, progress_increment=10, scan_message="🔍 **
     
     return True  # Data already exists
 
+async def resolve_display_name(guild, user_id_str):
+    """Resolve a user ID to their display name, trying multiple methods.
+    
+    Args:
+        guild: The Discord guild to look up members in
+        user_id_str: The user ID as a string
+    
+    Returns:
+        str: The user's display name, or 'Unknown User' as last resort
+    """
+    try:
+        uid = int(user_id_str)
+        
+        # Method 1: Try guild member cache (fastest, works if guild is chunked)
+        member = guild.get_member(uid)
+        if member:
+            return member.display_name
+        
+        # Method 2: Try to fetch the member from the guild (handles uncached members)
+        try:
+            member = await guild.fetch_member(uid)
+            if member:
+                return member.display_name
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+        
+        # Method 3: Try to fetch the user globally (works for users who left the server)
+        try:
+            user = await bot.fetch_user(uid)
+            if user:
+                return user.display_name
+        except (discord.NotFound, discord.HTTPException):
+            pass
+        
+    except (ValueError, Exception):
+        pass
+    
+    return f"Unknown User ({user_id_str})"
+
+
 # Load data on startup
 analytics_data = load_data()
 
@@ -284,6 +324,14 @@ def is_message_processed(message_id):
 async def on_ready():
     print(f'{bot.user} has connected to Discord!')
     print(f'Bot is in {len(bot.guilds)} server_guilds')
+    
+    # Pre-fetch all guild members so get_member() works reliably for display names
+    for guild in bot.guilds:
+        try:
+            await guild.chunk()
+            print(f"   ✅ Cached {guild.member_count} members for {guild.name}")
+        except Exception as e:
+            print(f"   ⚠️ Could not cache members for {guild.name}: {e}")
     
     if DEBUG_MODE:
         print(f"\n🔍 DEBUG: Bot startup complete")
@@ -600,7 +648,7 @@ async def stats_leaderboard(ctx, percentage: int = 50):
         timestamp=datetime.utcnow()
     )
     
-    # Helper function to format leaderboard
+    # Helper function to format leaderboard using resolve_display_name
     async def format_leaderboard(user_scores, limit):
         if not user_scores:
             return "No data available"
@@ -609,21 +657,7 @@ async def stats_leaderboard(ctx, percentage: int = 50):
         leaderboard_text = ""
         
         for i, (user_id, score) in enumerate(sorted_users, 1):
-            try:
-                # Try to get member from guild first (most reliable)
-                member = ctx.guild.get_member(int(user_id))
-                if member:
-                    username = member.display_name
-                else:
-                    # Fallback: Try to fetch user from Discord API
-                    try:
-                        user = await bot.fetch_user(int(user_id))
-                        username = user.display_name if user else f"User {user_id}"
-                    except:
-                        username = f"User {user_id}"
-            except:
-                username = f"User {user_id}"
-            
+            username = await resolve_display_name(ctx.guild, user_id)
             medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"{i}."
             leaderboard_text += f"{medal} **{username}**: {score:,}\n"
         
@@ -767,18 +801,14 @@ async def stats_range(ctx, start_date: str = None, end_date: str = None):
             timestamp=datetime.utcnow()
         )
         
-        # Helper to format leaderboard
+        # Helper to format leaderboard using resolve_display_name
         async def format_leaderboard(user_scores, limit):
             if not user_scores:
                 return "No data"
             sorted_users = sorted(user_scores.items(), key=lambda x: x[1], reverse=True)[:limit]
             text = ""
             for i, (uid, score) in enumerate(sorted_users, 1):
-                try:
-                    member = ctx.guild.get_member(int(uid))
-                    name = member.display_name if member else f"User {uid}"
-                except:
-                    name = f"User {uid}"
+                name = await resolve_display_name(ctx.guild, uid)
                 medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"{i}."
                 text += f"{medal} **{name}**: {score:,}\n"
             return text
@@ -1035,18 +1065,14 @@ async def stats_server(ctx, start_date: str = None, end_date: str = None):
             timestamp=datetime.utcnow()
         )
         
-        # Helper to format leaderboard
+        # Helper to format leaderboard using resolve_display_name
         async def format_leaderboard(user_scores, limit):
             if not user_scores:
                 return "No data"
             sorted_users = sorted(user_scores.items(), key=lambda x: x[1], reverse=True)[:limit]
             text = ""
             for i, (uid, score) in enumerate(sorted_users, 1):
-                try:
-                    member = ctx.guild.get_member(int(uid))
-                    name = member.display_name if member else f"User {uid}"
-                except:
-                    name = f"User {uid}"
+                name = await resolve_display_name(ctx.guild, uid)
                 medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"{i}."
                 text += f"{medal} **{name}**: {score:,}\n"
             return text
