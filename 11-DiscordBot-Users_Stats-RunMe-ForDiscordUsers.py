@@ -1349,7 +1349,7 @@ async def stats_help(ctx):
     )
     
     embed.add_field(
-        name="📊 All-Time Commands",
+        name="📊 Date-All Commands",
         value="""
         `!stats` - Top 50% leaderboard (default)
         `!stats 25` - Top 25% of users
@@ -1362,7 +1362,7 @@ async def stats_help(ctx):
     )
     
     embed.add_field(
-        name="📅 Date Range Commands",
+        name="📅 Date-Range Commands",
         value="""
         `!stats_range 2025-01-01 2025-12-31` - Leaderboard for a date range
         `!stats_range 2025-06-01` - From a date to now
